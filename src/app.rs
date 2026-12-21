@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
@@ -11,10 +11,12 @@ use eframe::egui::{
     Vec2, ViewportCommand, pos2, vec2,
 };
 
-use crate::decode::{THUMBNAIL_MAX_SIDE, load_color_image, load_thumbnail};
+use crate::decode::{THUMBNAIL_MAX_SIDE, load_thumbnail_cached};
 use crate::formats::dialog_extensions;
 use crate::gallery::{index_of, scan_siblings};
+use crate::loader::ImageLoader;
 use crate::theme;
+use crate::thumb_cache::{self, SourceStamp};
 
 /// Matches the native macOS titlebar so content lines up with the traffic-light buttons.
 const TOP_BAR_HEIGHT: f32 = 30.0;
@@ -23,6 +25,10 @@ const THUMB_GAP: f32 = 10.0;
 const FILMSTRIP_HEIGHT: f32 = THUMB_SLOT + 26.0;
 const NAV_RADIUS: f32 = 22.0;
 const STAGE_MARGIN: Vec2 = vec2(84.0, 28.0);
+/// 内存里最多保留多少张已解码的大图（当前图加上它前后相邻的图片）。
+const MAX_LOADED_IMAGES: usize = 5;
+/// 每帧最多上传多少张缩略图纹理，避免一次性涌入太多造成卡顿。
+const THUMBS_PER_FRAME: usize = 48;
 
 struct ThumbMessage {
     generation: u64,
@@ -30,11 +36,17 @@ struct ThumbMessage {
     image: Result<ColorImage, String>,
 }
 
+#[derive(Clone)]
 struct ImageInfo {
     width: usize,
     height: usize,
     bytes: Option<u64>,
     has_alpha: bool,
+}
+
+struct LoadedEntry {
+    stamp: Option<SourceStamp>,
+    result: Result<(TextureHandle, ImageInfo), String>,
 }
 
 pub struct PicViewerApp {
@@ -43,6 +55,8 @@ pub struct PicViewerApp {
     current_texture: Option<TextureHandle>,
     current_info: Option<ImageInfo>,
     current_error: Option<String>,
+    loaded: HashMap<PathBuf, LoadedEntry>,
+    loader: ImageLoader,
     thumbs: HashMap<PathBuf, TextureHandle>,
     thumb_failed: HashSet<PathBuf>,
     generation: Arc<AtomicU64>,
@@ -56,12 +70,17 @@ impl PicViewerApp {
         install_cjk_fonts(&cc.egui_ctx);
         theme::apply(&cc.egui_ctx);
 
+        // 启动时顺手清理一次过大的缩略图缓存，不阻塞界面。
+        thread::spawn(thumb_cache::prune);
+
         let mut app = Self {
             files: Vec::new(),
             current_index: 0,
             current_texture: None,
             current_info: None,
             current_error: None,
+            loaded: HashMap::new(),
+            loader: ImageLoader::new(&cc.egui_ctx, 2),
             thumbs: HashMap::new(),
             thumb_failed: HashSet::new(),
             generation: Arc::new(AtomicU64::new(0)),
@@ -82,7 +101,7 @@ impl PicViewerApp {
         if !path.is_file() {
             self.current_texture = None;
             self.current_info = None;
-            self.current_error = Some(format!("找不到文件：{}", path.display()));
+            self.current_error = Some(crate::tr!("找不到文件：{path}", path = path.display()));
             return;
         }
 
@@ -90,9 +109,14 @@ impl PicViewerApp {
         self.current_index = index_of(&self.files, &path).unwrap_or(0);
         self.thumbs.clear();
         self.thumb_failed.clear();
+        self.loaded.clear();
+        self.loader.reset();
+        self.current_texture = None;
+        self.current_info = None;
+        self.current_error = None;
         self.scroll_to_current = true;
         self.load_current(ctx);
-        self.start_thumbnail_worker(ctx);
+        self.start_thumbnail_workers(ctx);
     }
 
     fn current_path(&self) -> Option<&PathBuf> {
@@ -107,45 +131,170 @@ impl PicViewerApp {
             return;
         };
 
-        match load_color_image(&path) {
-            Ok(image) => {
-                let [width, height] = image.resolution();
-                let has_alpha = image.pixels().iter().any(|pixel| pixel.a() < 255);
-                let bytes = std::fs::metadata(&path).ok().map(|meta| meta.len());
-                self.current_texture = Some(ctx.load_texture(
-                    format!("main:{}", path.display()),
-                    image,
-                    TextureOptions::LINEAR,
-                ));
-                self.current_info = Some(ImageInfo {
-                    width,
-                    height,
-                    bytes,
-                    has_alpha,
-                });
-                self.current_error = None;
-            }
-            Err(error) => {
-                self.current_texture = None;
-                self.current_info = None;
-                self.current_error = Some(error);
-            }
-        }
+        self.apply_loaded(&path);
+        self.request_loads();
         self.scroll_to_current = true;
         self.update_window_title(ctx);
     }
 
-    fn start_thumbnail_worker(&mut self, ctx: &Context) {
+    /// 如果 `path` 已经解码好，就把它设为当前显示的图片。返回是否已就绪。
+    ///
+    /// 还没解码好时保留上一张图片的画面，等后台加载完成后再替换，避免切换时界面卡住或闪烁。
+    fn apply_loaded(&mut self, path: &Path) -> bool {
+        // 图片在磁盘上被修改过，缓存的内容已经过期。
+        let stale = self
+            .loaded
+            .get(path)
+            .is_some_and(|entry| entry.stamp != SourceStamp::of(path));
+        if stale {
+            self.loaded.remove(path);
+        }
+
+        match self.loaded.get(path).map(|entry| &entry.result) {
+            Some(Ok((texture, info))) => {
+                self.current_texture = Some(texture.clone());
+                self.current_info = Some(info.clone());
+                self.current_error = None;
+                true
+            }
+            Some(Err(error)) => {
+                self.current_texture = None;
+                self.current_info = None;
+                self.current_error = Some(error.clone());
+                true
+            }
+            None => {
+                self.current_info = None;
+                self.current_error = None;
+                false
+            }
+        }
+    }
+
+    /// 请求加载当前图片，并预加载前后相邻的两张，这样逐张翻看时几乎是瞬间切换。
+    fn request_loads(&mut self) {
+        let count = self.files.len();
+        if count == 0 {
+            return;
+        }
+        let mut indices = vec![
+            self.current_index,
+            (self.current_index + 1) % count,
+            (self.current_index + count - 1) % count,
+        ];
+        indices.dedup();
+        let mut wanted: Vec<PathBuf> = Vec::new();
+        for index in indices {
+            let path = &self.files[index];
+            if !self.loaded.contains_key(path) && !wanted.contains(path) {
+                wanted.push(path.clone());
+            }
+        }
+        self.loader.request(wanted);
+    }
+
+    fn poll_loads(&mut self, ctx: &Context) {
+        let results = self.loader.poll();
+        if results.is_empty() {
+            return;
+        }
+
+        for result in results {
+            let path = result.path;
+            let entry = result.image.map(|loaded| {
+                let [width, height] = loaded.image.resolution();
+                let info = ImageInfo {
+                    width,
+                    height,
+                    bytes: std::fs::metadata(&path).ok().map(|meta| meta.len()),
+                    has_alpha: loaded.has_alpha,
+                };
+                let texture = ctx.load_texture(
+                    format!("main:{}", path.display()),
+                    loaded.image,
+                    TextureOptions::LINEAR,
+                );
+                (texture, info)
+            });
+            self.loaded.insert(
+                path.clone(),
+                LoadedEntry {
+                    stamp: result.stamp,
+                    result: entry,
+                },
+            );
+            if self.current_path() == Some(&path) {
+                self.apply_loaded(&path);
+            }
+        }
+
+        self.evict_loaded();
+        ctx.request_repaint();
+    }
+
+    /// 只保留离当前图片最近的几张，避免翻看大文件夹时内存不断增长。
+    fn evict_loaded(&mut self) {
+        let count = self.files.len();
+        while self.loaded.len() > MAX_LOADED_IMAGES && count > 0 {
+            let distance = |path: &PathBuf| {
+                let index = self.files.iter().position(|file| file == path);
+                index.map_or(usize::MAX, |index| {
+                    let forward = (index + count - self.current_index) % count;
+                    forward.min(count - forward)
+                })
+            };
+            let Some(farthest) = self.loaded.keys().max_by_key(|path| distance(path)).cloned()
+            else {
+                break;
+            };
+            self.loaded.remove(&farthest);
+        }
+    }
+
+    fn start_thumbnail_workers(&mut self, ctx: &Context) {
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         let (tx, rx) = mpsc::channel();
         self.thumb_rx = Some(rx);
 
-        let files = self.files.clone();
-        let ctx = ctx.clone();
-        let generation_flag = Arc::clone(&self.generation);
-        thread::spawn(move || {
-            decode_thumbnails(generation, generation_flag, files, tx, ctx);
-        });
+        // 从当前图片开始向两侧交替处理，让用户眼前的缩略图最先出现。
+        let count = self.files.len();
+        let mut order = Vec::with_capacity(count);
+        for step in 0..count {
+            let offset = step.div_ceil(2);
+            let index = if step % 2 == 1 {
+                self.current_index + offset
+            } else {
+                self.current_index.wrapping_sub(offset)
+            };
+            if index < count {
+                order.push(index);
+            }
+        }
+        let mut seen = vec![false; count];
+        order.retain(|&index| !std::mem::replace(&mut seen[index], true));
+        for (index, seen) in seen.iter().enumerate() {
+            if !seen {
+                order.push(index);
+            }
+        }
+
+        let jobs: Arc<Vec<PathBuf>> =
+            Arc::new(order.into_iter().map(|index| self.files[index].clone()).collect());
+        let cursor = Arc::new(AtomicUsize::new(0));
+        let threads = thread::available_parallelism()
+            .map_or(2, |n| n.get())
+            .saturating_sub(1)
+            .clamp(1, 4);
+        for _ in 0..threads {
+            let jobs = Arc::clone(&jobs);
+            let cursor = Arc::clone(&cursor);
+            let generation_flag = Arc::clone(&self.generation);
+            let tx = tx.clone();
+            let ctx = ctx.clone();
+            thread::spawn(move || {
+                decode_thumbnails(generation, generation_flag, jobs, cursor, tx, ctx);
+            });
+        }
     }
 
     fn poll_thumbnails(&mut self, ctx: &Context) {
@@ -154,12 +303,15 @@ impl PicViewerApp {
         };
 
         let current_generation = self.generation.load(Ordering::SeqCst);
-        let mut received = false;
-        while let Ok(message) = rx.try_recv() {
+        let mut uploaded = 0;
+        while uploaded < THUMBS_PER_FRAME {
+            let Ok(message) = rx.try_recv() else {
+                return ctx_repaint_if(ctx, uploaded > 0);
+            };
             if message.generation != current_generation {
                 continue;
             }
-            received = true;
+            uploaded += 1;
             match message.image {
                 Ok(image) => {
                     let key = message.path.display().to_string();
@@ -172,10 +324,8 @@ impl PicViewerApp {
                 }
             }
         }
-
-        if received {
-            ctx.request_repaint();
-        }
+        // 这一帧上传的数量到上限了，下一帧继续。
+        ctx.request_repaint();
     }
 
     fn show_index(&mut self, ctx: &Context, index: usize) {
@@ -213,8 +363,8 @@ impl PicViewerApp {
 
     fn pick_file(&mut self, ctx: &Context) {
         let mut dialog = rfd::FileDialog::new()
-            .set_title("打开图片")
-            .add_filter("图片", &dialog_extensions());
+            .set_title(crate::tr!("打开图片"))
+            .add_filter(crate::tr!("图片"), &dialog_extensions());
         if let Some(path) = self.current_path()
             && let Some(parent) = path.parent()
         {
@@ -228,9 +378,13 @@ impl PicViewerApp {
     fn handle_keyboard(&mut self, ctx: &Context) {
         let mut go_prev = false;
         let mut go_next = false;
+        let mut open = false;
         let mut quit = false;
 
         ctx.input_mut(|input| {
+            if input.consume_key(egui::Modifiers::COMMAND, Key::O) {
+                open = true;
+            }
             if input.consume_key(egui::Modifiers::NONE, Key::ArrowLeft)
                 || input.consume_key(egui::Modifiers::NONE, Key::ArrowUp)
             {
@@ -247,6 +401,9 @@ impl PicViewerApp {
             }
         });
 
+        if open {
+            self.pick_file(ctx);
+        }
         if go_prev {
             self.show_previous(ctx);
         }
@@ -313,7 +470,8 @@ impl PicViewerApp {
             + meta_galley
                 .as_ref()
                 .map_or(0.0, |galley| gap + galley.size().x);
-        let mut x = rect.center().x - total_width / 2.0;
+        let content_left = rect.left() + theme::TITLEBAR_INSET;
+        let mut x = ((content_left + rect.right()) / 2.0 - total_width / 2.0).max(content_left + 8.0);
         let name_width = name_galley.size().x;
         let name_height = name_galley.size().y;
         painter.galley(
@@ -346,26 +504,6 @@ impl PicViewerApp {
                 counter,
                 theme::TEXT_DIM,
             );
-        }
-
-        let open_rect = Rect::from_min_size(
-            pos2(rect.left() + theme::TITLEBAR_INSET + 8.0, center_y - 11.0),
-            vec2(52.0, 22.0),
-        );
-        ui.spacing_mut().interact_size.y = open_rect.height();
-        ui.spacing_mut().button_padding = vec2(10.0, 0.0);
-        if ui
-            .put(
-                open_rect,
-                egui::Button::new(RichText::new("打开").size(12.5))
-                    .corner_radius(6)
-                    .min_size(open_rect.size()),
-            )
-            .on_hover_text("打开图片")
-            .on_hover_cursor(CursorIcon::PointingHand)
-            .clicked()
-        {
-            self.pick_file(ui.ctx());
         }
     }
 
@@ -420,9 +558,10 @@ impl PicViewerApp {
             );
         } else if let Some(error) = self.current_error.clone() {
             self.draw_error_card(ui, rect, &error);
-        } else {
+        } else if self.files.is_empty() {
             self.draw_empty_card(ui, rect);
         }
+        // 否则图片还在后台加载，舞台先留空。
 
         if self.files.len() > 1 {
             let hovered = ui.rect_contains_pointer(rect);
@@ -438,7 +577,7 @@ impl PicViewerApp {
     }
 
     fn draw_empty_card(&mut self, ui: &mut egui::Ui, rect: Rect) {
-        let card = Rect::from_center_size(rect.center(), vec2(400.0, 290.0));
+        let card = Rect::from_center_size(rect.center(), vec2(440.0, 290.0));
         paint_card(ui.painter(), card);
 
         let painter = ui.painter();
@@ -450,33 +589,40 @@ impl PicViewerApp {
         );
         paint_picture_icon(painter, icon_center, 40.0, theme::ACCENT);
 
-        painter.text(
+        paint_centered_text(
+            painter,
             pos2(card.center().x, card.top() + 146.0),
-            Align2::CENTER_CENTER,
-            "打开一张图片开始浏览",
+            crate::tr!("打开一张图片开始浏览"),
             FontId::proportional(18.0),
             theme::TEXT,
+            card.width() - 40.0,
         );
-        painter.text(
-            pos2(card.center().x, card.top() + 174.0),
-            Align2::CENTER_CENTER,
-            "同一文件夹中的其他图片会排列在底部",
+        paint_centered_text(
+            painter,
+            pos2(card.center().x, card.top() + 176.0),
+            crate::tr!("同一文件夹中的其他图片会排列在底部"),
             FontId::proportional(13.0),
             theme::TEXT_DIM,
+            card.width() - 40.0,
         );
 
         let button_rect =
-            Rect::from_center_size(pos2(card.center().x, card.top() + 222.0), vec2(148.0, 38.0));
-        if primary_button(ui, button_rect, "选择图片").clicked() {
+            Rect::from_center_size(pos2(card.center().x, card.top() + 222.0), vec2(160.0, 38.0));
+        if primary_button(ui, button_rect, crate::tr!("选择图片")).clicked() {
             self.pick_file(ui.ctx());
         }
 
-        ui.painter().text(
+        let hint = crate::tr!(
+            "← →  切换图片      {open}  打开      Esc  退出",
+            open = open_shortcut_label()
+        );
+        paint_centered_text(
+            ui.painter(),
             pos2(card.center().x, card.bottom() - 22.0),
-            Align2::CENTER_CENTER,
-            "← →  切换图片      Esc  退出",
+            &hint,
             FontId::proportional(11.5),
             theme::TEXT_FAINT,
+            card.width() - 32.0,
         );
     }
 
@@ -494,12 +640,13 @@ impl PicViewerApp {
             FontId::proportional(22.0),
             theme::DANGER,
         );
-        painter.text(
+        paint_centered_text(
+            painter,
             pos2(card.center().x, card.top() + 104.0),
-            Align2::CENTER_CENTER,
-            "无法显示这张图片",
+            crate::tr!("无法显示这张图片"),
             FontId::proportional(16.0),
             theme::TEXT,
+            card.width() - 40.0,
         );
         painter.text(
             pos2(card.center().x, card.top() + 132.0),
@@ -512,9 +659,9 @@ impl PicViewerApp {
         if self.files.is_empty() {
             let button_rect = Rect::from_center_size(
                 pos2(card.center().x, card.bottom() - 34.0),
-                vec2(128.0, 34.0),
+                vec2(148.0, 34.0),
             );
-            if primary_button(ui, button_rect, "重新选择").clicked() {
+            if primary_button(ui, button_rect, crate::tr!("重新选择")).clicked() {
                 self.pick_file(ui.ctx());
             }
         }
@@ -568,6 +715,7 @@ impl PicViewerApp {
 
 impl eframe::App for PicViewerApp {
     fn logic(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        self.poll_loads(ctx);
         self.poll_thumbnails(ctx);
     }
 
@@ -577,6 +725,7 @@ impl eframe::App for PicViewerApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.handle_keyboard(ui.ctx());
+        self.poll_loads(ui.ctx());
         self.poll_thumbnails(ui.ctx());
 
         egui::Panel::top("top_bar")
@@ -606,15 +755,20 @@ impl eframe::App for PicViewerApp {
 fn decode_thumbnails(
     generation: u64,
     current: Arc<AtomicU64>,
-    files: Vec<PathBuf>,
+    jobs: Arc<Vec<PathBuf>>,
+    cursor: Arc<AtomicUsize>,
     tx: Sender<ThumbMessage>,
     ctx: Context,
 ) {
-    for path in files {
+    loop {
         if current.load(Ordering::SeqCst) != generation {
             break;
         }
-        let image = load_thumbnail(&path, THUMBNAIL_MAX_SIDE);
+        let Some(path) = jobs.get(cursor.fetch_add(1, Ordering::SeqCst)).cloned() else {
+            break;
+        };
+        let image = std::panic::catch_unwind(|| load_thumbnail_cached(&path, THUMBNAIL_MAX_SIDE))
+            .unwrap_or_else(|_| Err(String::from("decoder panicked")));
         if tx
             .send(ThumbMessage {
                 generation,
@@ -629,6 +783,12 @@ fn decode_thumbnails(
     }
 }
 
+fn ctx_repaint_if(ctx: &Context, condition: bool) {
+    if condition {
+        ctx.request_repaint();
+    }
+}
+
 fn draw_thumb(
     ui: &mut egui::Ui,
     path: &Path,
@@ -637,6 +797,10 @@ fn draw_thumb(
     selected: bool,
 ) -> egui::Response {
     let (slot, response) = ui.allocate_exact_size(Vec2::splat(THUMB_SLOT), Sense::click());
+    // 胶片条可能有成百上千张，只绘制可见范围内的。
+    if !ui.is_rect_visible(slot) {
+        return response;
+    }
     let hover = ui.animate_bool_with_time(response.id, response.hovered(), 0.12);
     let inner = slot.shrink(4.0);
     let painter = ui.painter();
@@ -732,9 +896,9 @@ fn nav_button(ui: &mut egui::Ui, stage: Rect, left: bool, visible: f32) -> bool 
     response
         .on_hover_cursor(CursorIcon::PointingHand)
         .on_hover_text(if left {
-            "上一张  ←"
+            crate::tr!("上一张  ←")
         } else {
-            "下一张  →"
+            crate::tr!("下一张  →")
         })
         .clicked()
 }
@@ -752,6 +916,26 @@ fn primary_button(ui: &mut egui::Ui, rect: Rect, label: &str) -> egui::Response 
             .corner_radius(10),
     )
     .on_hover_cursor(CursorIcon::PointingHand)
+}
+
+fn open_shortcut_label() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "⌘O"
+    } else {
+        "Ctrl+O"
+    }
+}
+
+fn paint_centered_text(
+    painter: &Painter,
+    center: Pos2,
+    text: &str,
+    font: FontId,
+    color: Color32,
+    max_width: f32,
+) {
+    let galley = painter.layout(text.to_owned(), font, color, max_width);
+    painter.galley(center - galley.size() / 2.0, galley, color);
 }
 
 fn paint_card(painter: &Painter, card: Rect) {
@@ -915,20 +1099,47 @@ fn load_system_cjk_font() -> Option<(Vec<u8>, u32)> {
 fn cjk_font_candidates() -> &'static [(&'static str, u32)] {
     #[cfg(target_os = "macos")]
     {
-        &[
-            ("/System/Library/Fonts/Hiragino Sans GB.ttc", 0),
-            ("/System/Library/Fonts/STHeiti Light.ttc", 0),
-            ("/Library/Fonts/Arial Unicode.ttf", 0),
-        ]
+        match crate::i18n::locale() {
+            crate::i18n::Locale::Japanese => &[
+                ("/System/Library/Fonts/Hiragino Sans GB.ttc", 0),
+                ("/Library/Fonts/Arial Unicode.ttf", 0),
+                ("/System/Library/Fonts/Supplemental/Arial Unicode.ttf", 0),
+            ],
+            crate::i18n::Locale::TraditionalChinese => &[
+                ("/System/Library/Fonts/Hiragino Sans GB.ttc", 0),
+                ("/System/Library/Fonts/Supplemental/Songti.ttc", 0),
+                ("/Library/Fonts/Arial Unicode.ttf", 0),
+            ],
+            _ => &[
+                ("/System/Library/Fonts/Hiragino Sans GB.ttc", 0),
+                ("/System/Library/Fonts/STHeiti Light.ttc", 0),
+                ("/Library/Fonts/Arial Unicode.ttf", 0),
+            ],
+        }
     }
     #[cfg(target_os = "windows")]
     {
-        &[
-            ("C:\\Windows\\Fonts\\msyh.ttc", 0),
-            ("C:\\Windows\\Fonts\\msyh.ttf", 0),
-            ("C:\\Windows\\Fonts\\simhei.ttf", 0),
-            ("C:\\Windows\\Fonts\\simsun.ttc", 0),
-        ]
+        match crate::i18n::locale() {
+            crate::i18n::Locale::Japanese => &[
+                ("C:\\Windows\\Fonts\\YuGothM.ttc", 0),
+                ("C:\\Windows\\Fonts\\YuGothR.ttc", 0),
+                ("C:\\Windows\\Fonts\\meiryo.ttc", 0),
+                ("C:\\Windows\\Fonts\\msgothic.ttc", 0),
+                ("C:\\Windows\\Fonts\\msyh.ttc", 0),
+            ],
+            crate::i18n::Locale::TraditionalChinese => &[
+                ("C:\\Windows\\Fonts\\msjh.ttc", 0),
+                ("C:\\Windows\\Fonts\\msjh.ttf", 0),
+                ("C:\\Windows\\Fonts\\mingliu.ttc", 0),
+                ("C:\\Windows\\Fonts\\msyh.ttc", 0),
+            ],
+            _ => &[
+                ("C:\\Windows\\Fonts\\msyh.ttc", 0),
+                ("C:\\Windows\\Fonts\\msyh.ttf", 0),
+                ("C:\\Windows\\Fonts\\simhei.ttf", 0),
+                ("C:\\Windows\\Fonts\\simsun.ttc", 0),
+            ],
+        }
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {

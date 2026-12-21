@@ -2,7 +2,10 @@ mod app;
 mod decode;
 mod formats;
 mod gallery;
+mod i18n;
+mod loader;
 mod theme;
+mod thumb_cache;
 
 use std::path::PathBuf;
 

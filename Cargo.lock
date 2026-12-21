@@ -2792,6 +2792,7 @@ dependencies = [
  "egui",
  "image",
  "rfd",
+ "sys-locale",
 ]
 
 [[package]]

@@ -1,0 +1,15 @@
+简体中文	繁體中文	English	日本語
+← →  切换图片      {open}  打开      Esc  退出	← →  切換圖片      {open}  打開      Esc  結束	← →  Switch images      {open}  Open      Esc  Quit	← →  画像を切り替え      {open}  開く      Esc  終了
+上一张  ←	上一張  ←	Previous  ←	前へ  ←
+下一张  →	下一張  →	Next  →	次へ  →
+同一文件夹中的其他图片会排列在底部	同一資料夾中的其他圖片會排列在底部	Other images in the same folder appear along the bottom	同じフォルダの他の画像が下部に並びます
+图片	圖片	Images	画像
+打开一张图片开始浏览	打開一張圖片開始瀏覽	Open an image to start browsing	画像を開いて閲覧を開始
+打开图片	打開圖片	Open Image	画像を開く
+找不到文件：{path}	找不到檔案：{path}	File not found: {path}	ファイルが見つかりません：{path}
+无法显示这张图片	無法顯示這張圖片	Can't display this image	この画像を表示できません
+无法解码图片: {err}	無法解碼圖片: {err}	Can't decode image: {err}	画像をデコードできません: {err}
+无法识别图片格式: {err}	無法識別圖片格式: {err}	Can't recognize image format: {err}	画像形式を認識できません: {err}
+无法读取文件: {err}	無法讀取檔案: {err}	Can't read file: {err}	ファイルを読み込めません: {err}
+重新选择	重新選擇	Choose Again	選び直す
+选择图片	選擇圖片	Choose Image	画像を選択
