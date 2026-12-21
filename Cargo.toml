@@ -1,0 +1,13 @@
+[package]
+name = "picviewer"
+version = "0.1.0"
+edition = "2024"
+description = "Cross-platform image viewer"
+license = "MIT"
+readme = "README.md"
+
+[dependencies]
+eframe = "0.38.1"
+egui = "0.38.1"
+image = "0.25.10"
+rfd = "0.18"
