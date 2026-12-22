@@ -75,6 +75,8 @@ Packaging scripts live in the repository. They are not required to build from so
 | `./package-mac.sh` | `dist/PicViewer.app` and a zip, on macOS |
 | `./package-deb.sh` | `dist/picviewer_<version>_amd64.deb`. On Linux x86_64 it builds locally; elsewhere it builds `linux/amd64` with Docker |
 
+Installing the package registers PicViewer as a handler for every format it can open: JPEG, PNG, GIF, WebP, BMP, TIFF, ICO, TGA, QOI, PNM, HDR, OpenEXR, DDS, Farbfeld, and AVIF. On Ubuntu, `sudo apt install ./dist/picviewer_<version>_amd64.deb` refreshes the desktop and MIME databases. On macOS, copy `PicViewer.app` to Applications and open it once; the app then appears in Finder’s Open With menu. Preview stays the default viewer unless you change it.
+
 On macOS, a copy downloaded from the browser is quarantined. If the system says the app is damaged or cannot be opened, clear that attribute and open it again:
 
 ```bash

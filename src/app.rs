@@ -93,7 +93,26 @@ impl PicViewerApp {
             app.open_path(&cc.egui_ctx, path);
         }
 
+        #[cfg(target_os = "macos")]
+        {
+            crate::macos_open::attach_context(&cc.egui_ctx);
+            app.open_pending_macos_files(&cc.egui_ctx);
+        }
+
         app
+    }
+
+    fn open_pending_macos_files(&mut self, ctx: &Context) {
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(path) = crate::macos_open::take_pending().into_iter().next() {
+                self.open_path(ctx, path);
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = ctx;
+        }
     }
 
     fn open_path(&mut self, ctx: &Context, path: PathBuf) {
@@ -724,6 +743,7 @@ impl eframe::App for PicViewerApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.open_pending_macos_files(ui.ctx());
         self.handle_keyboard(ui.ctx());
         self.poll_loads(ui.ctx());
         self.poll_thumbnails(ui.ctx());

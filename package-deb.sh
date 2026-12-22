@@ -85,7 +85,8 @@ pack_deb() {
     "$stage/DEBIAN" \
     "$stage/usr/bin" \
     "$stage/usr/share/applications" \
-    "$stage/usr/share/icons/hicolor/scalable/apps"
+    "$stage/usr/share/icons/hicolor/scalable/apps" \
+    "$stage/usr/share/mime/packages"
   install -m 0755 "$bin" "$stage/usr/bin/picviewer"
   strip --strip-unneeded "$stage/usr/bin/picviewer"
 
@@ -100,9 +101,25 @@ Icon=picviewer
 Terminal=false
 Categories=Graphics;Viewer;
 Keywords=image;photo;viewer;
-MimeType=image/jpeg;image/png;image/gif;image/webp;image/bmp;image/tiff;image/x-icon;image/avif;
+MimeType=image/jpeg;image/pjpeg;image/png;image/gif;image/webp;image/bmp;image/x-bmp;image/x-ms-bmp;image/x-dib;image/tiff;image/vnd.microsoft.icon;image/x-icon;image/ico;image/icon;image/x-ico;image/avif;image/x-tga;image/tga;image/targa;image/x-targa;image/qoi;image/x-portable-anymap;image/x-portable-bitmap;image/x-portable-graymap;image/x-portable-pixmap;image/vnd.radiance;image/x-hdr;image/x-exr;image/x-dds;image/vnd.ms-dds;image/x-farbfeld;
 StartupWMClass=PicViewer
 EOF
+
+  # Ubuntu 24.04 的 shared-mime-info 还不认识 Farbfeld，安装时补上这种类型。
+  cat > "$stage/usr/share/mime/packages/picviewer.xml" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="image/x-farbfeld">
+    <comment>Farbfeld image</comment>
+    <comment xml:lang="zh_CN">Farbfeld 图像</comment>
+    <magic priority="50">
+      <match type="string" value="farbfeld" offset="0"/>
+    </magic>
+    <glob pattern="*.ff"/>
+  </mime-type>
+</mime-info>
+EOF
+  chmod 0644 "$stage/usr/share/mime/packages/picviewer.xml"
 
   install -m 0644 "$root/assets/picviewer.svg" \
     "$stage/usr/share/icons/hicolor/scalable/apps/picviewer.svg"
@@ -141,11 +158,45 @@ Architecture: amd64
 Maintainer: $DEB_MAINTAINER
 Installed-Size: $installed_size
 Depends: $depends
-Recommends: libvulkan1, mesa-vulkan-drivers, libfontconfig1, libx11-6, libxkbcommon0, libwayland-client0
+Recommends: libvulkan1, mesa-vulkan-drivers, libfontconfig1, libx11-6, libxkbcommon0, libwayland-client0, desktop-file-utils, shared-mime-info
 Homepage: https://github.com/duhaifeng/PicViewer
 Description: cross-platform image viewer
  打开一张图片后，会把同目录下的其他图片加载到底部缩略图。
 EOF
+
+  cat > "$stage/DEBIAN/postinst" <<'EOF'
+#!/bin/sh
+set -e
+if [ "$1" = "configure" ]; then
+  if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database -q /usr/share/applications || true
+  fi
+  if command -v update-mime-database >/dev/null 2>&1; then
+    update-mime-database /usr/share/mime >/dev/null || true
+  fi
+  if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+    gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor || true
+  fi
+fi
+EOF
+
+  cat > "$stage/DEBIAN/postrm" <<'EOF'
+#!/bin/sh
+set -e
+if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
+  if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database -q /usr/share/applications || true
+  fi
+  if command -v update-mime-database >/dev/null 2>&1; then
+    update-mime-database /usr/share/mime >/dev/null || true
+  fi
+  if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+    gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor || true
+  fi
+fi
+EOF
+
+  chmod 0755 "$stage/DEBIAN/postinst" "$stage/DEBIAN/postrm"
 
   chmod 755 "$stage"
   out="$root/dist/picviewer_${version}_amd64.deb"

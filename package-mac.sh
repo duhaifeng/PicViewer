@@ -114,6 +114,143 @@ cat > "$app/Contents/Info.plist" <<EOF
   <string>11.0</string>
   <key>NSHighResolutionCapable</key>
   <true/>
+  <key>CFBundleDocumentTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleTypeName</key>
+      <string>Image</string>
+      <key>CFBundleTypeRole</key>
+      <string>Viewer</string>
+      <key>LSHandlerRank</key>
+      <string>Alternate</string>
+      <key>LSItemContentTypes</key>
+      <array>
+        <string>public.jpeg</string>
+        <string>public.png</string>
+        <string>com.compuserve.gif</string>
+        <string>org.webmproject.webp</string>
+        <string>com.microsoft.bmp</string>
+        <string>public.tiff</string>
+        <string>com.microsoft.ico</string>
+        <string>com.truevision.tga-image</string>
+        <string>public.avif</string>
+        <string>public.pbm</string>
+        <string>public.radiance</string>
+        <string>com.ilm.openexr-image</string>
+        <string>com.microsoft.dds</string>
+        <string>com.picviewer.jfif-image</string>
+        <string>com.picviewer.qoi-image</string>
+        <string>com.picviewer.pnm-image</string>
+        <string>com.picviewer.farbfeld-image</string>
+      </array>
+      <key>CFBundleTypeExtensions</key>
+      <array>
+        <string>jpg</string>
+        <string>jpeg</string>
+        <string>jpe</string>
+        <string>jfif</string>
+        <string>png</string>
+        <string>gif</string>
+        <string>webp</string>
+        <string>bmp</string>
+        <string>dib</string>
+        <string>tif</string>
+        <string>tiff</string>
+        <string>ico</string>
+        <string>tga</string>
+        <string>qoi</string>
+        <string>pnm</string>
+        <string>ppm</string>
+        <string>pgm</string>
+        <string>pbm</string>
+        <string>hdr</string>
+        <string>exr</string>
+        <string>dds</string>
+        <string>ff</string>
+        <string>avif</string>
+      </array>
+    </dict>
+  </array>
+  <key>UTImportedTypeDeclarations</key>
+  <array>
+    <dict>
+      <key>UTTypeIdentifier</key>
+      <string>com.picviewer.jfif-image</string>
+      <key>UTTypeDescription</key>
+      <string>JFIF image</string>
+      <key>UTTypeConformsTo</key>
+      <array>
+        <string>public.jpeg</string>
+        <string>public.image</string>
+      </array>
+      <key>UTTypeTagSpecification</key>
+      <dict>
+        <key>public.filename-extension</key>
+        <array>
+          <string>jfif</string>
+        </array>
+        <key>public.mime-type</key>
+        <string>image/jpeg</string>
+      </dict>
+    </dict>
+    <dict>
+      <key>UTTypeIdentifier</key>
+      <string>com.picviewer.qoi-image</string>
+      <key>UTTypeDescription</key>
+      <string>Quite OK Image</string>
+      <key>UTTypeConformsTo</key>
+      <array>
+        <string>public.image</string>
+      </array>
+      <key>UTTypeTagSpecification</key>
+      <dict>
+        <key>public.filename-extension</key>
+        <array>
+          <string>qoi</string>
+        </array>
+        <key>public.mime-type</key>
+        <string>image/qoi</string>
+      </dict>
+    </dict>
+    <dict>
+      <key>UTTypeIdentifier</key>
+      <string>com.picviewer.pnm-image</string>
+      <key>UTTypeDescription</key>
+      <string>Portable anymap image</string>
+      <key>UTTypeConformsTo</key>
+      <array>
+        <string>public.image</string>
+      </array>
+      <key>UTTypeTagSpecification</key>
+      <dict>
+        <key>public.filename-extension</key>
+        <array>
+          <string>pnm</string>
+        </array>
+        <key>public.mime-type</key>
+        <string>image/x-portable-anymap</string>
+      </dict>
+    </dict>
+    <dict>
+      <key>UTTypeIdentifier</key>
+      <string>com.picviewer.farbfeld-image</string>
+      <key>UTTypeDescription</key>
+      <string>Farbfeld image</string>
+      <key>UTTypeConformsTo</key>
+      <array>
+        <string>public.image</string>
+      </array>
+      <key>UTTypeTagSpecification</key>
+      <dict>
+        <key>public.filename-extension</key>
+        <array>
+          <string>ff</string>
+        </array>
+        <key>public.mime-type</key>
+        <string>image/x-farbfeld</string>
+      </dict>
+    </dict>
+  </array>
 </dict>
 </plist>
 EOF
@@ -121,6 +258,12 @@ printf 'APPL????' > "$app/Contents/PkgInfo"
 
 if command -v codesign >/dev/null 2>&1; then
   codesign --force --deep --sign - "$app"
+fi
+
+# 让本机立刻看到新的图片类型声明。用户把应用拖进“应用程序”并打开一次后，系统也会自动登记。
+lsregister="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+if [ -x "$lsregister" ]; then
+  "$lsregister" -f "$app" >/dev/null
 fi
 
 zip="$root/dist/PicViewer_${version}_macos_${arch}.zip"

@@ -75,6 +75,8 @@ picviewer /path/to/photo.jpg
 | `./package-mac.sh` | 在 macOS 上生成 `dist/PicViewer.app` 和对应的 zip |
 | `./package-deb.sh` | 生成 `dist/picviewer_<版本>_amd64.deb`。在 Linux x86_64 上本地编译；在其他系统上通过 Docker 编译 `linux/amd64` |
 
+安装后会把 PicViewer 注册为可打开它支持的全部格式：JPEG、PNG、GIF、WebP、BMP、TIFF、ICO、TGA、QOI、PNM、HDR、OpenEXR、DDS、Farbfeld 和 AVIF。在 Ubuntu 上执行 `sudo apt install ./dist/picviewer_<版本>_amd64.deb` 时，会刷新桌面和 MIME 数据库。在 macOS 上，把 `PicViewer.app` 拷到“应用程序”并打开一次后，访达的“打开方式”里就会出现它。系统默认的图片查看器仍是“预览”，除非你自己改掉。
+
 在 macOS 上，从浏览器下载的应用会被标上隔离属性。如果系统提示应用已损坏或无法打开，执行下面的命令去掉隔离属性，然后再打开：
 
 ```bash

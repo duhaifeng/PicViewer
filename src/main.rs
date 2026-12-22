@@ -4,6 +4,8 @@ mod formats;
 mod gallery;
 mod i18n;
 mod loader;
+#[cfg(target_os = "macos")]
+mod macos_open;
 mod theme;
 mod thumb_cache;
 
@@ -12,7 +14,13 @@ use std::path::PathBuf;
 use app::PicViewerApp;
 
 fn main() -> eframe::Result {
-    let initial_path = std::env::args_os().nth(1).map(PathBuf::from);
+    #[cfg(target_os = "macos")]
+    macos_open::install();
+
+    let initial_path = std::env::args_os()
+        .nth(1)
+        .map(PathBuf::from)
+        .filter(|path| !path.as_os_str().to_string_lossy().starts_with('-'));
 
     let mut viewport = eframe::egui::ViewportBuilder::default()
         .with_inner_size([1180.0, 800.0])

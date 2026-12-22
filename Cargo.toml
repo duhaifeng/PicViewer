@@ -1,6 +1,6 @@
 [package]
 name = "picviewer"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Cross-platform image viewer"
 license = "MIT"
@@ -12,6 +12,25 @@ egui = "0.38.1"
 image = "0.25.10"
 rfd = "0.18"
 sys-locale = "0.3"
+
+# 版本与 winit 保持一致，用来接收 Finder 打开文件的事件。
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.5.2"
+objc2-app-kit = { version = "0.2.2", default-features = false, features = [
+    "std",
+    "NSApplication",
+    "NSResponder",
+] }
+objc2-foundation = { version = "0.2.2", default-features = false, features = [
+    "std",
+    "NSAppleEventDescriptor",
+    "NSAppleEventManager",
+    "NSArray",
+    "NSNotification",
+    "NSObject",
+    "NSString",
+    "NSURL",
+] }
 
 # debug 构建下也优化依赖库（图片解码、渲染），否则 `./restart.sh` 的调试版解码会慢一个数量级。
 [profile.dev.package."*"]
